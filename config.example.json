@@ -1,5 +1,7 @@
 {
   "apiBaseUrl": "https://api-cn.mofluxapi.com/v1",
+  "apiProtocol": "responses",
+  "apiKeyEnv": "MOFLUX_API_KEY",
   "model": "gpt-6.1-sol",
   "port": 17863,
   "timeoutMs": 60000

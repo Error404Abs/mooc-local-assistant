@@ -8,15 +8,21 @@ import { Writable } from 'node:stream';
 
 export const DEFAULTS = Object.freeze({
   apiBaseUrl: 'https://api-cn.mofluxapi.com/v1',
+  apiProtocol: 'responses', apiKeyEnv: 'MOFLUX_API_KEY',
   model: 'gpt-6.1-sol', port: 17863, timeoutMs: 60000,
 });
 const normalize = s => s.normalize('NFKC').replace(/\s+/g, ' ').trim();
+const validCourseId = id => typeof id === 'string' && /^icourse163:(learn|spoc):[a-z0-9_-]{1,128}$/.test(id);
+const legacyCourse = normalize('中国文化传承与科技创新');
+const apiTestQuestion = { course: 'API 连接测试', type: 'single', stem: '1 + 1 等于多少？',
+  options: [{ id: 'A', text: '2' }, { id: 'B', text: '3' }] };
 export class AppError extends Error {
   constructor(code, message, status = 400) { super(message); this.code = code; this.status = status; }
 }
 export function validateQuestion(q) {
   if (!q || !['single', 'multiple'].includes(q.type) || typeof q.stem !== 'string' ||
       !q.stem.trim() || q.stem.length > 10000 || typeof q.course !== 'string' ||
+      (q.courseId !== undefined && !validCourseId(q.courseId)) ||
       q.course.length > 300 || !Array.isArray(q.options) || q.options.length < 2 || q.options.length > 26) {
     throw new AppError('INVALID_QUESTION', '题目结构无效或不支持该题型。');
   }
@@ -26,11 +32,11 @@ export function validateQuestion(q) {
         ids.has(o.id) || texts.has(normalize(o.text))) throw new AppError('INVALID_OPTIONS', '选项无效或有重复内容。');
     ids.add(o.id); texts.add(normalize(o.text));
   }
-  return { course: normalize(q.course), type: q.type, stem: normalize(q.stem),
+  return { course: normalize(q.course), ...(q.courseId ? { courseId: q.courseId } : {}), type: q.type, stem: normalize(q.stem),
     options: q.options.map(o => ({ id: o.id, text: normalize(o.text) })) };
 }
 export function questionKey(q) {
-  return createHash('sha256').update(JSON.stringify([q.course, q.type, q.stem,
+  return createHash('sha256').update(JSON.stringify([q.courseId ? [q.courseId] : q.course, q.type, q.stem,
     q.options.map(o => o.text).sort()])).digest('hex');
 }
 export function validateAnswer(answer, q) {
@@ -54,17 +60,53 @@ Do not invent evidence or claim certainty based on a numerical confidence score.
 Return ONLY JSON: {"status":"answered" or "uncertain","optionIds":["A"],"reason":"brief Chinese explanation"}.
 For uncertain, use an empty optionIds array. Use only IDs provided in the question.`;
 
+const protocols = {
+  responses: {
+    path: 'responses',
+    body(model, question) {
+      return { model, store: false, max_output_tokens: 4096,
+        input: [{ role: 'system', content: [{ type: 'input_text', text: instructions }] },
+          { role: 'user', content: [{ type: 'input_text', text: question }] }] };
+    },
+    text(data) {
+      if (data.status && data.status !== 'completed') {
+        throw new AppError('INCOMPLETE_ANSWER', 'AI 回答未完成，已暂停。', 502);
+      }
+      return (data.output || []).filter(item => item?.type === 'message')
+        .flatMap(item => item.content || []).filter(item => item?.type === 'output_text')
+        .map(item => item.text).join('');
+    },
+  },
+  'chat-completions': {
+    path: 'chat/completions',
+    body(model, question) {
+      return { model, messages: [{ role: 'system', content: instructions }, { role: 'user', content: question }] };
+    },
+    text(data) {
+      const choice = data.choices?.[0];
+      if (choice && choice.finish_reason !== 'stop') {
+        throw new AppError('INCOMPLETE_ANSWER', 'AI 回答未完成，已暂停。', 502);
+      }
+      return choice?.message?.refusal ? '' : choice?.message?.content;
+    },
+  },
+};
+
 export async function askModel(q, { apiKey, config, fetchImpl = fetch }) {
-  if (!apiKey) throw new AppError('NO_API_KEY', '本机服务未配置 MOFLUX_API_KEY。', 503);
+  const apiKeyEnv = config.apiKeyEnv ?? DEFAULTS.apiKeyEnv;
+  if (!apiKey) throw new AppError('NO_API_KEY', `本机服务未配置 ${apiKeyEnv}。`, 503);
+  const apiProtocol = config.apiProtocol ?? DEFAULTS.apiProtocol;
+  if (!Object.hasOwn(protocols, apiProtocol)) throw new AppError('CONFIG_INVALID', '未知 API 协议。');
+  const protocol = protocols[apiProtocol];
+  const { course, type, stem, options } = q;
+  const question = JSON.stringify({ course, type, stem, options });
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(), config.timeoutMs);
   try {
-    const response = await fetchImpl(`${config.apiBaseUrl.replace(/\/+$/, '')}/responses`, {
+    const response = await fetchImpl(`${config.apiBaseUrl.replace(/\/+$/, '')}/${protocol.path}`, {
       method: 'POST', redirect: 'error', signal: abort.signal,
       headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: config.model, store: false, max_output_tokens: 4096,
-        input: [{ role: 'system', content: [{ type: 'input_text', text: instructions }] },
-          { role: 'user', content: [{ type: 'input_text', text: JSON.stringify(q) }] }] }),
+      body: JSON.stringify(protocol.body(config.model, question)),
     });
     if (!response.ok) {
       const codes = { 401: ['AUTH_FAILED', 'API 密钥无效或已失效。'], 403: ['AUTH_FAILED', '该密钥无权调用此模型。'],
@@ -77,12 +119,14 @@ export async function askModel(q, { apiKey, config, fetchImpl = fetch }) {
     if (raw.length > 2_000_000) throw new AppError('INVALID_ANSWER', 'AI 响应过大，已暂停。', 502);
     let data;
     try { data = JSON.parse(raw); } catch { throw new AppError('INVALID_ANSWER', 'AI 服务未返回有效 JSON。', 502); }
-    if (data.status && data.status !== 'completed') throw new AppError('INCOMPLETE_ANSWER', 'AI 回答未完成，已暂停。', 502);
-    const text = (data.output || []).filter(item => item.type === 'message')
-      .flatMap(item => item.content || []).filter(item => item.type === 'output_text').map(item => item.text).join('');
     let answer;
-    try { answer = JSON.parse(text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')); }
-    catch { throw new AppError('INVALID_ANSWER', 'AI 返回的答案无法解析，已停止自动提交。', 502); }
+    try {
+      const text = protocol.text(data);
+      answer = JSON.parse(text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, ''));
+    } catch (error) {
+      if (error instanceof AppError) throw error;
+      throw new AppError('INVALID_ANSWER', 'AI 返回的答案无法解析，已停止自动提交。', 502);
+    }
     return { ...validateAnswer(answer, q), source: 'ai' };
   } catch (error) {
     if (error instanceof AppError) throw error;
@@ -96,15 +140,31 @@ async function readJson(path, fallback) {
   catch (error) { if (error.code === 'ENOENT') return fallback; throw new AppError('CONFIG_INVALID', '本机配置或答案缓存损坏，请查看安装说明。', 500); }
 }
 export async function loadConfig(dir) {
-  const cfg = { ...DEFAULTS, ...await readJson(join(dir, 'config.json'), {}) };
+  const settings = await readJson(join(dir, 'config.json'), {});
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
+    throw new AppError('CONFIG_INVALID', 'config.json 必须是 JSON 对象。');
+  }
+  const cfg = { ...DEFAULTS, ...settings };
   let url;
   try { url = new URL(cfg.apiBaseUrl); } catch { throw new AppError('CONFIG_INVALID', 'API 地址格式无效。'); }
   if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash ||
+      typeof cfg.apiBaseUrl !== 'string' || /\/(responses|chat\/completions)\/*$/.test(url.pathname) ||
       !Number.isInteger(cfg.port) || cfg.port < 1024 || cfg.port > 65535 ||
       !Number.isInteger(cfg.timeoutMs) || cfg.timeoutMs < 1000 || cfg.timeoutMs > 120000 ||
       typeof cfg.model !== 'string' || !cfg.model.trim() || cfg.model.length > 200) {
-    throw new AppError('CONFIG_INVALID', '请检查 config.json 中的地址、模型、端口及超时设置。');
+    throw new AppError('CONFIG_INVALID', '请检查 config.json 中的 API 基础地址、模型、端口及超时设置。');
   }
+  if (typeof cfg.apiProtocol !== 'string' || !Object.hasOwn(protocols, cfg.apiProtocol)) {
+    throw new AppError('CONFIG_INVALID', 'apiProtocol 须为 responses 或 chat-completions。');
+  }
+  if (typeof cfg.apiKeyEnv !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(cfg.apiKeyEnv)) {
+    throw new AppError('CONFIG_INVALID', 'apiKeyEnv 须为有效的环境变量名称。');
+  }
+  if (cfg.legacyCourseId !== undefined && !validCourseId(cfg.legacyCourseId)) {
+    throw new AppError('CONFIG_INVALID', 'legacyCourseId 格式错误，请从原课程页面的“检查页面”结果复制课程标识。');
+  }
+  cfg.apiBaseUrl = url.href.replace(/\/+$/, '');
+  cfg.model = cfg.model.trim();
   return cfg;
 }
 function sameToken(a, b) {
@@ -143,6 +203,13 @@ export async function createService({ dataDir, apiKey, config = DEFAULTS, token,
   const cachePath = join(dataDir, 'answers-cache.json');
   const cache = initialCache || await readJson(cachePath, {});
   let busy = false, saveQueue = Promise.resolve();
+  const apiProtocol = config.apiProtocol ?? DEFAULTS.apiProtocol;
+  async function queryAI(q) {
+    if (busy) throw new AppError('BUSY', '已有 AI 请求正在进行，请稍后手动重试。', 409);
+    busy = true;
+    try { return await askModel(q, { apiKey, config, fetchImpl }); }
+    finally { busy = false; }
+  }
   function reply(res, status, value) {
     res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
@@ -155,11 +222,24 @@ export async function createService({ dataDir, apiKey, config = DEFAULTS, token,
       }
       if (!sameToken(req.headers['x-mooc-token'], token)) throw new AppError('UNAUTHORIZED', '连接码不正确，请从启动窗口复制连接码。', 401);
       if (req.method === 'GET' && req.url === '/health') return reply(res, 200, {
-        ready: Boolean(apiKey), model: config.model, version: '1.0.0',
+        ready: Boolean(apiKey), model: config.model, apiProtocol, version: '1.1.1',
       });
-      if (req.method !== 'POST' || !['/solve', '/feedback'].includes(req.url)) throw new AppError('NOT_FOUND', '接口不存在。', 404);
+      if (req.method !== 'POST' || !['/solve', '/feedback', '/test-api'].includes(req.url)) {
+        throw new AppError('NOT_FOUND', '接口不存在。', 404);
+      }
       if (!(req.headers['content-type'] || '').startsWith('application/json')) throw new AppError('CONTENT_TYPE', '仅接受 JSON 请求。', 415);
-      const body = await bodyJson(req), q = validateQuestion(body.question);
+      const body = await bodyJson(req);
+      if (req.url === '/test-api') {
+        if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length) {
+          throw new AppError('INVALID_API_TEST', 'AI 连接测试只接受空 JSON 对象。');
+        }
+        const result = await queryAI(apiTestQuestion);
+        if (result.status !== 'answered' || result.optionIds[0] !== 'A') {
+          throw new AppError('API_TEST_FAILED', 'AI 已响应，但未正确完成连接测试题。', 502);
+        }
+        return reply(res, 200, { ok: true, model: config.model, apiProtocol });
+      }
+      const q = validateQuestion(body?.question);
       if (req.url === '/feedback') {
         const answer = validateAnswer({ status: 'answered', optionIds: body.correctOptionIds, reason: '平台显示的正确答案' }, q);
         cache[questionKey(q)] = { correctTexts: answer.optionIds.map(id => q.options.find(o => o.id === id).text),
@@ -171,17 +251,18 @@ export async function createService({ dataDir, apiKey, config = DEFAULTS, token,
         await saveQueue;
         return reply(res, 200, { saved: true });
       }
-      const hit = cache[questionKey(q)];
+      let hit = cache[questionKey(q)];
+      // Old cache records are keyed by title only. Reuse them solely for the explicitly bound original course.
+      if (!hit && q.courseId && q.courseId === config.legacyCourseId && q.course === legacyCourse) {
+        hit = cache[questionKey({ ...q, courseId: undefined })];
+      }
       if (hit && Array.isArray(hit.correctTexts)) {
         const ids = hit.correctTexts.map(text => q.options.find(o => o.text === text)?.id);
         if (ids.length && ids.every(Boolean)) return reply(res, 200, {
           ...validateAnswer({ status: 'answered', optionIds: ids, reason: '使用此前平台确认的答案。' }, q), source: 'cache',
         });
       }
-      if (busy) throw new AppError('BUSY', '已有一道题正在调用 AI，请稍后手动恢复。', 409);
-      busy = true;
-      try { reply(res, 200, await askModel(q, { apiKey, config, fetchImpl })); }
-      finally { busy = false; }
+      return reply(res, 200, await queryAI(q));
     } catch (error) {
       const known = error instanceof AppError;
       reply(res, known ? error.status : 500, { error: { code: known ? error.code : 'INTERNAL_ERROR',
@@ -192,9 +273,9 @@ export async function createService({ dataDir, apiKey, config = DEFAULTS, token,
   server.headersTimeout = 5000;
   return { server, token };
 }
-async function promptKey() {
-  if (!process.stdin.isTTY) throw new AppError('NO_API_KEY', '请设置 MOFLUX_API_KEY，或双击启动.cmd 后输入密钥。');
-  process.stdout.write('请输入 Moflux API key（输入不会显示，仅用于本次运行）：');
+async function promptKey(envName) {
+  if (!process.stdin.isTTY) throw new AppError('NO_API_KEY', `请设置 ${envName}，或在终端启动后输入密钥。`);
+  process.stdout.write(`请输入 API key（${envName}，输入隐藏，仅用于本次运行）：`);
   const sink = new Writable({ write(_chunk, _encoding, done) { done(); } });
   const rl = createInterface({ input: process.stdin, output: sink, terminal: true });
   return new Promise((resolveKey, reject) => {
@@ -205,11 +286,11 @@ async function promptKey() {
 export async function main() {
   const dir = dirname(fileURLToPath(import.meta.url));
   const config = await loadConfig(dir);
-  if (!process.env.MOFLUX_API_KEY) process.env.MOFLUX_API_KEY = await promptKey();
-  if (!process.env.MOFLUX_API_KEY?.trim()) throw new AppError('NO_API_KEY', '密钥为空，未启动服务。');
-  const { server, token } = await createService({ dataDir: join(dir, 'local-data'), config, apiKey: process.env.MOFLUX_API_KEY.trim() });
+  const apiKey = process.env[config.apiKeyEnv]?.trim() || await promptKey(config.apiKeyEnv);
+  if (!apiKey) throw new AppError('NO_API_KEY', '密钥为空，未启动服务。');
+  const { server, token } = await createService({ dataDir: join(dir, 'local-data'), config, apiKey });
   await new Promise((ok, fail) => { server.once('error', fail); server.listen(config.port, '127.0.0.1', ok); });
-  console.log(`\nMOOC 本机服务已启动：http://127.0.0.1:${config.port}\n模型：${config.model}\n连接码：${token}\n\n把连接码填入课程页面的脚本面板。保持此窗口打开；Ctrl+C 停止服务。\n密钥不会写入文件。`);
+  console.log(`\nMOOC 本机服务已启动：http://127.0.0.1:${config.port}\n模型：${config.model}（${config.apiProtocol}）\n连接码：${token}\n\n把连接码填入课程页面的脚本面板。保持此窗口打开；Ctrl+C 停止服务。\n密钥不会写入文件。`);
   process.once('SIGINT', () => { server.closeAllConnections(); server.close(() => process.exit(0)); });
 }
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

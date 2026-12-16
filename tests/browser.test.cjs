@@ -11,8 +11,14 @@ function html(type = 'checkbox') {
     <button id="submit">提交</button></div><label><input type="checkbox" checked>自动播放下一视频</label>`;
 }
 function fixture(t, options = {}) {
-  const dom = new JSDOM(html(options.type), { url: 'https://www.icourse163.org/learn/test', pretendToBeVisual: true });
+  const dom = new JSDOM(html(options.type), {
+    url: options.pageUrl || 'https://www.icourse163.org/learn/test', pretendToBeVisual: true,
+  });
   const { window } = dom, doc = window.document;
+  if (options.heading === null) doc.querySelector('h1').remove();
+  else if (options.heading) doc.querySelector('h1').textContent = options.heading;
+  if (options.title) doc.title = options.title;
+  const stored = options.stored || new Map();
   const records = { requests: [], submissions: 0, continues: 0, notices: [] };
   let playing = false, currentTime = 0;
   const video = doc.querySelector('video');
@@ -31,7 +37,8 @@ function fixture(t, options = {}) {
     submit.onclick = () => { records.continues++; doc.querySelector('.quiz').remove(); };
   };
   const answer = options.answer || { status: 'answered', optionIds: options.type === 'radio' ? ['A'] : ['A', 'B', 'C'], reason: '模拟解释', source: 'ai' };
-  const gm = { getValue: (key, fallback) => key === 'localToken' ? TOKEN : fallback, setValue() {},
+  const gm = { getValue: (key, fallback) => stored.get(key) ?? (key === 'localToken' ? TOKEN : fallback),
+    setValue: (key, value) => stored.set(key, value),
     notification: n => records.notices.push(n),
     request(request) {
       records.requests.push(request);
@@ -43,7 +50,9 @@ function fixture(t, options = {}) {
         options.beforeResponse?.(route, doc);
         if (options.networkError && route === '/solve') return request.onerror();
         const error = (options.serviceError && route === '/solve') || (options.feedbackError && route === '/feedback');
-        const result = route === '/health' ? { ready: true, model: 'test-model' } : route === '/feedback' ? { saved: true } : answer;
+        const result = route === '/health' ? { ready: true, model: 'test-model' } :
+          route === '/feedback' ? { saved: true } :
+            route === '/test-api' ? { ok: true, model: 'test-model', apiProtocol: 'chat-completions' } : answer;
         request.onload({ status: error ? 502 : 200, responseText: JSON.stringify(error ? { error: { message: options.serviceError || options.feedbackError } } : result) });
       }, options.delay || 0);
       return { abort() { cancelled = true; window.clearTimeout(id); request.onabort(); } };
@@ -188,6 +197,28 @@ test('custom controls without a verifiable selected state are rejected', async t
 test('diagnostics only reads page and never calls service', t => {
   const f = fixture(t); f.app.diagnose(); assert.match(f.app.state.lastResult, /只读检查成功/); assert.equal(f.records.requests.length, 0);
 });
+test('the API connection button sends only an empty request and never starts solving', async t => {
+  const f = fixture(t);
+  const button = f.doc.querySelector('[data-field="test-api"]');
+  assert.equal(f.records.requests.length, 0);
+  button.click();
+  assert.equal(button.disabled, true);
+  assert.equal(f.doc.querySelector('[data-field="start"]').disabled, true);
+  await new Promise(ok => f.window.setTimeout(ok, 10));
+  assert.deepEqual(f.records.requests.map(r => [new URL(r.url).pathname, r.data]), [['/test-api', '{}']]);
+  assert.equal(f.records.submissions, 0);
+  assert.equal(f.app.state.active, false);
+  assert.match(f.app.state.phase, /连接测试通过/);
+  assert.match(f.doc.querySelector('[data-field="model"]').textContent, /test-model.*chat-completions/);
+  assert.equal(button.disabled, false);
+});
+test('the API connection button validates the pairing code before making a request', t => {
+  const f = fixture(t);
+  f.doc.querySelector('[data-field="token"]').value = '';
+  f.doc.querySelector('[data-field="test-api"]').click();
+  assert.equal(f.records.requests.length, 0);
+  assert.match(f.app.state.phase, /48 位连接码/);
+});
 test('MOOC CSS-only correct/wrong icons are read as a true/false single-choice question', t => {
   const f = fixture(t, { type: 'radio' }); makeJudgment(f);
   const q = readQuiz(f.doc, COURSE);
@@ -247,9 +278,115 @@ test('assistant cannot start on another course', async t => {
   const f = fixture(t); f.doc.querySelector('h1').textContent = '另一门课程'; await f.app.start();
   assert.equal(f.records.requests.length, 0); assert.equal(f.records.submissions, 0); assert.match(f.app.state.phase, /未确认目标课程/);
 });
+test('uses the current course with an exact title and stable route identifier', async t => {
+  const f = fixture(t);
+  f.window.history.replaceState(null, '', '/learn/HIT-309001?tid=1487851457#/learn/content');
+  f.doc.querySelector('h1').textContent = '计算机组成原理（上）';
+  f.doc.querySelector('[data-field="use-course"]').click();
+  f.app.diagnose();
+  assert.match(f.app.state.lastResult, /icourse163:learn:hit-309001/);
+  assert.equal(f.records.requests.length, 0);
+  await f.app.start();
+  const { question } = JSON.parse(f.records.requests.find(r => r.url.endsWith('/solve')).data);
+  assert.equal(question.course, '计算机组成原理(上)');
+  assert.equal(question.courseId, 'icourse163:learn:hit-309001');
+  assert.equal(f.records.submissions, 1);
+});
+test('allows naming a course manually and restores its name on a later visit', async t => {
+  const stored = new Map();
+  const pageUrl = 'https://www.icourse163.org/learn/DEMO-123?tid=456';
+  const first = fixture(t, { stored, pageUrl, heading: null });
+  first.doc.querySelector('[data-field="course"]').value = '自己填写的课程名';
+  await first.app.start();
+  assert.equal(first.records.submissions, 1);
+  const second = fixture(t, { stored, pageUrl, heading: null });
+  assert.equal(second.doc.querySelector('[data-field="course"]').value, '自己填写的课程名');
+  await second.app.start();
+  const { question } = JSON.parse(second.records.requests.find(r => r.url.endsWith('/solve')).data);
+  assert.equal(question.course, '自己填写的课程名');
+  assert.equal(question.courseId, 'icourse163:learn:demo-123');
+});
+test('uses a saved custom name while keeping the actual page title as a separate check', async t => {
+  const stored = new Map();
+  const first = fixture(t, { stored, heading: '官方课程名称' });
+  const input = first.doc.querySelector('[data-field="course"]');
+  input.value = '我的课程别名';
+  input.dispatchEvent(new first.window.Event('input'));
+  await first.app.start();
+  assert.equal(first.records.submissions, 1);
+  const next = fixture(t, { stored, heading: '官方课程名称' });
+  assert.equal(next.doc.querySelector('[data-field="course"]').value, '我的课程别名');
+  await next.app.start();
+  const { question } = JSON.parse(next.records.requests.find(r => r.url.endsWith('/solve')).data);
+  assert.equal(question.course, '我的课程别名');
+  next.app.pause();
+  next.doc.querySelector('[data-field="use-course"]').click();
+  assert.equal(next.doc.querySelector('[data-field="course"]').value, '官方课程名称');
+});
+test('recognizes the MOOC title format when there is no course heading', t => {
+  const f = fixture(t, { heading: null, title: '计算机组成原理（上）_哈尔滨工业大学_中国大学MOOC(慕课)' });
+  assert.equal(f.doc.querySelector('[data-field="course"]').value, '计算机组成原理(上)');
+});
+test('uses the MOOC course title element ahead of an unrelated lesson heading', async t => {
+  const f = fixture(t, { pageUrl: 'https://www.icourse163.org/learn/ZJU-199001', heading: '第一周' });
+  const title = f.doc.createElement('span');
+  title.className = 'course-title f-ib f-vam';
+  title.textContent = '程序设计入门——C语言';
+  f.doc.body.prepend(title);
+  f.doc.querySelector('[data-field="use-course"]').click();
+  await f.app.start();
+  const { question } = JSON.parse(f.records.requests.find(r => r.url.endsWith('/solve')).data);
+  assert.equal(question.course, '程序设计入门——C语言');
+  assert.equal(question.courseId, 'icourse163:learn:zju-199001');
+  assert.equal(f.records.submissions, 1);
+});
+test('rejects a public course landing page even if its title matches', async t => {
+  const f = fixture(t, { pageUrl: 'https://www.icourse163.org/course/DEMO-123' });
+  f.doc.querySelector('[data-field="course"]').value = COURSE;
+  await f.app.start();
+  assert.equal(f.records.requests.length, 0);
+  assert.match(f.app.state.phase, /课程学习页/);
+});
 test('changing course during API request cannot submit', async t => {
   const f = fixture(t, { beforeResponse(route, doc) { if (route === '/solve') doc.querySelector('h1').textContent = '另一门课程'; } });
   await f.app.start(); assert.equal(f.records.submissions, 0); assert.match(f.app.state.phase, /离开目标课程/);
+});
+for (const route of ['/learn/OTHER-123?tid=456', '/learn/test?tid=789']) {
+  test(`navigation to ${route} during an AI request blocks submission even if the title is unchanged`, async t => {
+    const f = fixture(t, { pageUrl: 'https://www.icourse163.org/learn/test?tid=456',
+      beforeResponse(path, doc) {
+        if (path === '/solve') doc.defaultView.history.replaceState(null, '', route);
+      } });
+    await f.app.start();
+    assert.equal(f.records.submissions, 0);
+    assert.equal(f.doc.querySelectorAll('.quiz input:checked').length, 0);
+    assert.match(f.app.state.phase, /离开目标课程/);
+  });
+}
+test('moving to another lesson while waiting for an answer prevents a stale submission', async t => {
+  const f = fixture(t, { beforeResponse(path, doc) {
+    if (path === '/solve') doc.defaultView.history.replaceState(null, '', '#/learn/content?lesson=456');
+  } });
+  await f.app.start();
+  assert.equal(f.records.submissions, 0);
+  assert.match(f.app.state.phase, /学习页面地址已变化/);
+});
+test('moving to another lesson between questions keeps monitoring the same course', async t => {
+  const f = fixture(t);
+  await f.app.start();
+  f.window.history.replaceState(null, '', '#/learn/content?lesson=456');
+  await f.app.scan();
+  assert.equal(f.app.state.active, true);
+  assert.equal(f.records.submissions, 1);
+});
+test('navigation while saving feedback cannot click continue on the new course', async t => {
+  const f = fixture(t, { beforeResponse(path, doc) {
+    if (path === '/feedback') doc.defaultView.history.replaceState(null, '', '/learn/OTHER-123');
+  } });
+  await f.app.start();
+  assert.equal(f.records.submissions, 1);
+  assert.equal(f.records.continues, 0);
+  assert.match(f.app.state.phase, /离开目标课程/);
 });
 test('failed checkbox selection cannot trigger submission', async t => {
   const f = fixture(t); f.doc.querySelector('.quiz input').onclick = event => event.preventDefault();
@@ -272,16 +409,23 @@ test('readonly diagnostics does not erase the last platform verdict', async t =>
   assert.match(f.doc.querySelector('[data-field="verdict"]').textContent, /答对了/);
   assert.equal(f.app.state.judgment, 'correct');
 });
-test('browser and real loopback service complete the full flow and reuse content cache', async t => {
+for (const apiProtocol of ['responses', 'chat-completions']) test(`browser and loopback service complete the ${apiProtocol} flow and reuse content cache`, async t => {
   const { createService, DEFAULTS } = await import('../server.mjs');
   const { mkdtemp, rm, readFile } = require('node:fs/promises');
   const { tmpdir } = require('node:os'); const { join } = require('node:path');
   const dir = await mkdtemp(join(tmpdir(), 'mooc-integration-')); let modelCalls = 0;
-  const service = await createService({ dataDir: dir, token: TOKEN, apiKey: 'fake-test-key', config: DEFAULTS,
-    fetchImpl: async () => {
+  const service = await createService({ dataDir: dir, token: TOKEN, apiKey: 'fake-test-key', config: { ...DEFAULTS, apiProtocol },
+    fetchImpl: async (url, request) => {
       modelCalls++;
-      return new Response(JSON.stringify({ status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text',
-        text: JSON.stringify({ status: 'answered', optionIds: ['A', 'B', 'C'], reason: '模拟 API 回答' }) }] }] }));
+      const text = JSON.stringify({ status: 'answered', optionIds: ['A', 'B', 'C'], reason: '模拟 API 回答' });
+      const body = JSON.parse(request.body);
+      if (apiProtocol === 'chat-completions') {
+        assert.ok(url.endsWith('/chat/completions'));
+        assert.equal(JSON.parse(body.messages[1].content).course, COURSE);
+        return Response.json({ choices: [{ finish_reason: 'stop', message: { content: text } }] });
+      }
+      assert.ok(url.endsWith('/responses'));
+      return Response.json({ status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text }] }] });
     } });
   await new Promise(ok => service.server.listen(0, '127.0.0.1', ok));
   t.after(async () => { service.server.closeAllConnections(); await new Promise(ok => service.server.close(ok)); await rm(dir, { recursive: true, force: true }); });

@@ -1,6 +1,6 @@
 {
   "name": "mooc-local-assistant",
-  "version": "1.0.2",
+  "version": "1.1.1",
   "private": true,
   "description": "Tampermonkey course video question assistant with an authenticated loopback AI service",
   "license": "MIT",

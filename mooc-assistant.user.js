@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         中国大学MOOC 视频弹题助手（Moflux 本机版）
+// @name         中国大学MOOC 视频弹题助手（本机版）
 // @namespace    local.mooc-assistant
-// @version      1.0.2
+// @version      1.1.1
 // @description  识别文字单选/多选及判断题弹窗，经本机服务答题；遇到异常暂停。
 // @match        https://www.icourse163.org/*
 // @match        https://icourse163.org/*
@@ -16,7 +16,6 @@
 
 (function () {
   'use strict';
-  const COURSE = '中国文化传承与科技创新';
   const PANEL_ID = 'mooc-local-assistant';
   const clean = text => String(text || '').normalize('NFKC').replace(/\s+/g, ' ').trim();
   const textOf = el => clean(el.tagName === 'INPUT' ? el.value : el.textContent);
@@ -28,6 +27,23 @@
       if (p.hidden || css.display === 'none' || css.visibility === 'hidden' || css.visibility === 'collapse') return false;
     }
     return true;
+  }
+  function readCoursePage(doc) {
+    const url = new URL(doc.URL);
+    if (!/^https:\/\/(www\.)?icourse163\.org$/.test(url.origin)) return null;
+    const route = url.pathname.match(/^\/(learn|spoc\/learn)\/([a-z0-9_-]{1,128})\/?$/i);
+    if (!route) return null;
+    const scope = route[1].includes('/') ? 'spoc' : 'learn';
+    const id = `icourse163:${scope}:${route[2].toLowerCase()}`;
+    const term = url.searchParams.get('tid') || '';
+    for (const selector of ['.course-title, .j-course-title, .u-courseName, .j-courseName', 'h1']) {
+      const titles = new Set([...doc.querySelectorAll(selector)].filter(visible).map(textOf).filter(Boolean));
+      if (titles.size) return { id, term, title: titles.size === 1 ? [...titles][0] : '' };
+    }
+    const pageTitle = clean(doc.title);
+    const title = clean(pageTitle.match(/^(.+?)_[^_]+_中国大学MOOC(?:\(慕课\))?$/)?.[1] ||
+      pageTitle.match(/^(.+?)\s*[-_|｜]\s*中国大学MOOC(?:\(慕课\))?$/)?.[1]);
+    return { id, term, title };
   }
   function documents(root) {
     const found = [root];
@@ -124,20 +140,24 @@
     }
     throw new Error('发现提交按钮，但无法读取文字选项；可能使用了尚未适配的自定义控件。');
   }
-  function readQuiz(root, course) {
+  function readQuiz(root, course, courseId) {
     const docs = documents(root);
     const continues = docs.flatMap(doc => findActions(doc, ['继续学习', '继续观看', 'Continue']));
     if (continues.length > 1) throw new Error('发现多个继续按钮，无法确定答题弹窗。');
     if (continues.length === 1) return { kind: 'result', button: continues[0] };
     const submits = docs.flatMap(doc => findActions(doc, ['提交', '提交答案', 'Submit']));
     if (submits.length > 1) throw new Error('发现多个提交按钮，无法确定答题弹窗。');
-    return submits.length ? extractQuestion(submits[0], course) : null;
+    if (!submits.length) return null;
+    const question = extractQuestion(submits[0], course);
+    if (courseId) question.courseId = courseId;
+    return question;
   }
   function wireQuestion(q) {
-    return { course: q.course, type: q.type, stem: q.stem, options: q.options.map(o => ({ id: o.id, text: o.text })) };
+    return { course: q.course, ...(q.courseId ? { courseId: q.courseId } : {}),
+      type: q.type, stem: q.stem, options: q.options.map(o => ({ id: o.id, text: o.text })) };
   }
   const identity = q => JSON.stringify(wireQuestion(q));
-  const semanticIdentity = q => JSON.stringify([q.course, q.type, q.stem, q.options.map(o => o.text).sort()]);
+  const semanticIdentity = q => JSON.stringify([q.courseId || q.course, q.type, q.stem, q.options.map(o => o.text).sort()]);
   function readFeedback(button, q, expectedIds) {
     let container = button.parentElement, text = '';
     for (let i = 0; container && i < 9; i++, container = container.parentElement) {
@@ -164,17 +184,37 @@
   function createApp(win, gm, timings = {}) {
     const doc = win.document;
     const timing = { tick: 750, poll: 200, result: 15000, playback: 10000, paused: 20000, ...timings };
-    const state = { active: false, busy: false, phase: '尚未开始', generation: 0, question: null,
+    const state = { active: false, busy: false, phase: '尚未开始', generation: 0, course: null, question: null,
       answer: null, lastResult: '', judgment: null, submitted: new Set(), request: null, pausedAt: null };
-    let panel, timer, fields, status, recent, verdict;
+    let panel, timer, fields, status, recent, verdict, courseInfo, modelInfo, courseDraft;
     const boundDocs = new WeakSet();
-    function courseMatches() {
-      const walker = doc.createTreeWalker(doc.body, 4), parts = [doc.title];
-      let node;
-      while ((node = walker.nextNode())) {
-        if (!node.parentElement?.closest('#' + PANEL_ID + ',script,style')) parts.push(node.nodeValue);
+    function requireCurrentCourse() {
+      const page = readCoursePage(doc);
+      const running = state.course;
+      if (!page || page.id !== running.id || page.term !== running.term ||
+          (running.pageTitle && page.title !== running.pageTitle)) {
+        throw new Error('页面已离开目标课程，已暂停。');
       }
-      return clean(parts.join(' ')).includes(COURSE);
+      if (page.title) running.pageTitle = page.title;
+    }
+    function activeQuiz() {
+      requireCurrentCourse();
+      return readQuiz(doc, state.course.title, state.course.id);
+    }
+    function savedCourses() {
+      const courses = gm.getValue('courseNames', {});
+      return courses && typeof courses === 'object' && !Array.isArray(courses) ? courses : {};
+    }
+    function showCourse(page) {
+      courseInfo.textContent = page ? (page.title ? `页面课程：${page.title}` :
+        '未读到页面课程名称，可手动填写后使用。') : '请打开课程学习页。';
+    }
+    function fillCourse(restoreSaved) {
+      courseDraft = readCoursePage(doc);
+      showCourse(courseDraft);
+      const saved = courseDraft && savedCourses()[courseDraft.id];
+      const savedTitle = typeof saved === 'string' ? saved : '';
+      fields.course.value = (restoreSaved && savedTitle) || courseDraft?.title || savedTitle;
     }
     function render() {
       if (!panel) return;
@@ -196,7 +236,9 @@
       }
       fields.start.disabled = state.active || state.busy;
       fields.stop.disabled = !state.active;
-      fields.token.disabled = state.active; fields.port.disabled = state.active;
+      fields.testApi.disabled = fields.start.disabled;
+      fields.token.disabled = fields.start.disabled; fields.port.disabled = fields.start.disabled;
+      fields.course.disabled = fields.start.disabled; fields.useCourse.disabled = fields.start.disabled;
     }
     function phase(text) { state.phase = text; render(); }
     function pause(reason = '已手动暂停', notify = false) {
@@ -232,15 +274,16 @@
     async function waitUntil(check, timeout, generation, message) {
       const end = Date.now() + timeout;
       while (current(generation) && Date.now() < end) {
+        requireCurrentCourse();
         const value = check(); if (value) return value;
         await sleep(timing.poll);
       }
       if (!current(generation)) throw new Error('操作已取消。');
       throw new Error(message);
     }
-    function checkedLive(original) {
-      if (!courseMatches()) throw new Error('页面已离开目标课程，已暂停。');
-      const live = readQuiz(doc, COURSE);
+    function checkedLive(original, lessonUrl) {
+      const live = activeQuiz();
+      if (doc.URL !== lessonUrl) throw new Error('请求答案期间学习页面地址已变化，已暂停。');
       if (live?.kind !== 'question' || identity(live) !== identity(original) || live.container !== original.container ||
           live.options.some((o, index) => o.control !== original.options[index].control) ||
           live.options.some(o => o.control.disabled) || live.submit.disabled) throw new Error('题目、选项或弹窗状态已变化，已暂停。');
@@ -251,13 +294,15 @@
     }
     async function continuePlayback(result, generation) {
       if (!current(generation)) return;
+      requireCurrentCourse();
       phase('答案已确认，正在继续学习…');
       result.button.click();
-      await waitUntil(() => !readQuiz(doc, COURSE), timing.result, generation, '继续学习后弹窗未关闭，已暂停。');
+      await waitUntil(() => !readQuiz(doc, state.course.title), timing.result, generation, '继续学习后弹窗未关闭，已暂停。');
       const video = await waitUntil(() => {
         const list = videos(); return list.length === 1 ? list[0] : null;
       }, timing.playback, generation, '无法唯一确认视频播放器，需人工检查。');
       if (!current(generation)) return;
+      requireCurrentCourse();
       if (video.paused) {
         try { await video.play(); } catch { throw new Error('浏览器阻止了自动播放，请手动播放后再开始。'); }
       }
@@ -268,6 +313,7 @@
       phase('监测中，等待下一道弹题');
     }
     async function handleResult(result, generation) {
+      requireCurrentCourse();
       const feedback = readFeedback(result.button, state.question, state.answer?.optionIds);
       state.judgment = feedback.outcome;
       const outcomeText = { correct: '答对了', wrong: '答错了', unknown: '平台结果未确认' }[feedback.outcome];
@@ -282,6 +328,7 @@
         await request('/feedback', { question: wireQuestion(state.question), correctOptionIds: feedback.correctOptionIds }, generation);
       }
       if (!current(generation)) return;
+      requireCurrentCourse();
       if (feedback.outcome === 'wrong') throw new Error('平台显示答错，已记录可读取的正确答案；请人工处理后继续。');
       if (feedback.outcome !== 'correct') throw new Error('无法确认平台判题结果，已暂停，请人工检查。');
       render(); await continuePlayback(result, generation);
@@ -292,18 +339,22 @@
       state.question = q; state.answer = null; state.judgment = null;
       state.lastResult = `当前题目：${q.stem}\n正在请求答案…`;
       phase('正在读取题目并请求答案…');
+      const lessonUrl = doc.URL;
       const answer = validateAnswer(await request('/solve', { question: wireQuestion(q) }, generation), q);
       if (!current(generation)) return;
-      let live = checkedLive(q);
+      let live = checkedLive(q, lessonUrl);
       if (live.options.some(o => selected(o.control))) throw new Error('请求答案期间选项被修改，已暂停。');
       state.answer = answer;
       state.lastResult = `${answer.source === 'cache' ? '已确认题库' : 'AI'}建议：${answer.optionIds.join('、')}。${answer.reason || ''}`;
       phase('正在选择答案…');
       for (const option of live.options) {
         if (!current(generation)) return;
-        if (answer.optionIds.includes(option.id)) option.control.click();
+        if (answer.optionIds.includes(option.id)) {
+          requireCurrentCourse();
+          option.control.click();
+        }
       }
-      live = checkedLive(q);
+      live = checkedLive(q, lessonUrl);
       const chosen = live.options.filter(o => selected(o.control)).map(o => o.id).sort();
       if (chosen.join('') !== [...answer.optionIds].sort().join('')) throw new Error('无法验证勾选结果，已停止提交。');
       if (!current(generation)) return;
@@ -311,7 +362,7 @@
       phase('正在提交，等待平台反馈…');
       live.submit.click();
       const result = await waitUntil(() => {
-        const quiz = readQuiz(doc, COURSE);
+        const quiz = readQuiz(doc, state.course.title, state.course.id);
         if (quiz && quiz.kind === 'question' && identity(quiz) !== identity(q)) throw new Error('提交后出现了另一道题，需人工确认上一题结果。');
         return quiz?.kind === 'result' ? quiz : null;
       }, timing.result, generation, '提交后未读到判题结果，停止重试，请人工检查。').catch(error => {
@@ -328,7 +379,7 @@
       if (!state.active || !event.isTrusted || panel?.contains(event.target)) return;
       let onResult = false;
       try {
-        const quiz = readQuiz(doc, COURSE);
+        const quiz = readQuiz(doc, state.course.title);
         onResult = quiz?.kind === 'result' && (quiz.button === event.target || quiz.button.contains(event.target));
       } catch { /* scan will pause unsupported layouts. */ }
       if (state.question?.container.contains(event.target) || event.target?.tagName === 'VIDEO' || onResult) {
@@ -343,14 +394,16 @@
       }
     }
     async function scan() {
-      if (!state.active || state.busy) return;
+      if (!state.active) return;
+      try { requireCurrentCourse(); }
+      catch (error) { pause(error.message, true); return; }
+      if (state.busy) return;
       const generation = state.generation;
       state.busy = true; render();
       try {
-        if (!courseMatches()) throw new Error('页面已离开目标课程，已暂停。');
         bindDocuments();
         let q;
-        try { q = readQuiz(doc, COURSE); }
+        try { q = readQuiz(doc, state.course.title, state.course.id); }
         catch (error) {
           state.judgment = null;
           state.lastResult = `当前题目尚未提交。\n题目识别失败：${error.message}`;
@@ -372,31 +425,80 @@
       } catch (error) { if (current(generation)) pause(error.message, true); }
       finally { state.busy = false; render(); }
     }
+    function readConnection() {
+      const token = fields.token.value.trim(), port = Number(fields.port.value);
+      if (!/^[a-f0-9]{48}$/.test(token)) throw new Error('请填写启动窗口中的 48 位连接码（不是 API key）。');
+      if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('端口无效。');
+      return { token, port };
+    }
+    function showModel({ model, apiProtocol }) {
+      modelInfo.textContent = apiProtocol ? `模型：${model}（${apiProtocol}）` : `模型：${model}`;
+    }
+    async function testApi() {
+      if (state.active || state.busy) return;
+      try { readConnection(); }
+      catch (error) { phase(error.message); return; }
+      const generation = ++state.generation;
+      state.busy = true;
+      modelInfo.textContent = '';
+      phase('正在测试 AI 连接…');
+      try {
+        const result = await request('/test-api', {}, generation);
+        if (result?.ok !== true) throw new Error('本机服务未返回有效测试结果。');
+        if (generation === state.generation) {
+          showModel(result);
+          phase('AI 连接测试通过。');
+        }
+      } catch (error) {
+        if (generation === state.generation) phase('AI 连接测试失败。' + error.message);
+      } finally { state.busy = false; render(); }
+    }
     async function start() {
       if (state.active || state.busy) return;
-      const token = fields.token.value.trim(), port = Number(fields.port.value);
-      if (!/^[a-f0-9]{48}$/.test(token)) return pause('请填写启动窗口中的 48 位连接码（不是 API key）。');
-      if (!Number.isInteger(port) || port < 1024 || port > 65535) return pause('端口无效。');
-      if (!courseMatches()) return pause('未确认目标课程：中国文化传承与科技创新。请打开该课程的视频页。');
-      gm.setValue('localToken', token); gm.setValue('localPort', port);
+      let connection;
+      try { connection = readConnection(); }
+      catch (error) { return pause(error.message); }
+      const page = readCoursePage(doc);
+      showCourse(page);
+      const title = clean(fields.course.value);
+      if (!page) return pause('未确认目标课程，请打开中国大学 MOOC 的课程学习页。');
+      if (!title || title.length > 300) return pause('请填写课程名称，最多 300 字符。');
+      if (!courseDraft || page.id !== courseDraft.id || page.term !== courseDraft.term ||
+          (courseDraft.title && page.title !== courseDraft.title)) {
+        return pause('未确认目标课程。请点“使用当前课程”，或为此页重新填写课程名称。');
+      }
+      if (state.course?.id !== page.id || state.course?.term !== page.term || state.course?.title !== title) {
+        state.question = null; state.answer = null; state.judgment = null; state.lastResult = '';
+      }
+      state.course = { id: page.id, term: page.term, title, pageTitle: page.title };
+      gm.setValue('courseNames', { ...savedCourses(), [page.id]: title });
+      gm.setValue('localToken', connection.token); gm.setValue('localPort', connection.port);
+      modelInfo.textContent = '';
       state.active = true; state.generation++; state.pausedAt = null;
       const generation = state.generation;
       state.busy = true; phase('正在连接本机服务…');
       try {
         const health = await request('/health', null, generation);
         if (!health.ready) throw new Error('本机服务未配置 API 密钥。');
-        if (current(generation)) phase(`监测中（${health.model}）`);
+        if (current(generation)) {
+          requireCurrentCourse();
+          showModel(health);
+          phase('监测中，等待弹题');
+        }
       } catch (error) { if (current(generation)) pause(error.message, true); }
       finally { state.busy = false; render(); }
       if (current(generation)) await scan();
     }
     function diagnose() {
       try {
-        const quiz = readQuiz(doc, COURSE);
+        const page = readCoursePage(doc);
+        showCourse(page);
+        const quiz = readQuiz(doc, page?.title || clean(fields.course.value), page?.id);
         if (quiz?.kind === 'question') state.judgment = null;
         state.lastResult = quiz?.kind === 'question' ? `只读检查成功：${quiz.isJudgment ? '判断题' : quiz.type === 'single' ? '单选' : '多选'}；题干：${quiz.stem}\n${quiz.options.map(o => o.id + '. ' + o.text).join('\n')}` :
           quiz?.kind === 'result' ? '发现“继续学习”按钮。当前为判题结果界面。' :
           `未发现答题弹窗。可读页面数：${documents(doc).length}；可见视频数：${videos().length}。`;
+        if (page) state.lastResult += `\n课程标识：${page.id}`;
       } catch (error) { state.judgment = null; state.lastResult = '只读检查：' + error.message; }
       render();
     }
@@ -404,19 +506,31 @@
       if (doc.getElementById(PANEL_ID)) return false;
       panel = doc.createElement('aside'); panel.id = PANEL_ID;
       panel.style.cssText = 'position:fixed;right:16px;top:150px;width:300px;z-index:2147483000;background:white;color:#222;padding:14px;border:1px solid #ccc;border-radius:10px;box-shadow:0 4px 18px #0003;font:13px/1.6 sans-serif;max-height:70vh;overflow:auto;text-align:left';
-      panel.innerHTML = '<strong>MOOC 视频弹题助手</strong><div style="color:#666">仅支持：中国文化传承与科技创新</div>' +
+      panel.innerHTML = '<strong>MOOC 视频弹题助手</strong><div data-field="course-info" style="color:#666"></div>' +
+        '<label style="display:block;margin-top:8px">课程名称<input data-field="course" type="text" maxlength="300" style="box-sizing:border-box;width:100%"></label>' +
+        '<button type="button" data-field="use-course">使用当前课程</button>' +
         '<label style="display:block;margin-top:8px">本机连接码（不是 API key）<input data-field="token" type="password" autocomplete="off" style="box-sizing:border-box;width:100%"></label>' +
         '<label>本机端口 <input data-field="port" type="number" min="1024" max="65535" style="width:90px"></label>' +
         '<div style="margin:10px 0;display:flex;gap:6px"><button data-field="start">开始</button><button data-field="stop">暂停</button><button data-field="check">检查页面</button></div>' +
-        '<div data-field="status" role="status" style="white-space:pre-wrap"></div><div data-field="verdict" role="status" hidden></div><details style="margin-top:8px" open><summary>最近结果</summary><div data-field="recent" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:230px;overflow:auto"></div></details>' +
+        '<div style="margin-bottom:8px"><button type="button" data-field="test-api">测试 AI 连接</button> <small>发送一条示例请求，可能产生费用</small></div>' +
+        '<div data-field="model" style="color:#666"></div><div data-field="status" role="status" style="white-space:pre-wrap"></div><div data-field="verdict" role="status" hidden></div><details style="margin-top:8px" open><summary>最近结果</summary><div data-field="recent" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:230px;overflow:auto"></div></details>' +
         '<small style="color:#777">AI 可能答错；不确定、答错或异常时会暂停。</small>';
       doc.body.append(panel);
       const field = name => panel.querySelector(`[data-field="${name}"]`);
-      fields = { token: field('token'), port: field('port'), start: field('start'), stop: field('stop') };
+      fields = { course: field('course'), useCourse: field('use-course'),
+        token: field('token'), port: field('port'), start: field('start'), stop: field('stop'), testApi: field('test-api') };
       status = field('status'); recent = field('recent'); verdict = field('verdict');
+      courseInfo = field('course-info'); modelInfo = field('model');
+      fillCourse(true);
       fields.token.value = gm.getValue('localToken', ''); fields.port.value = gm.getValue('localPort', 17863);
       fields.start.addEventListener('click', () => { void start(); });
       fields.stop.addEventListener('click', () => pause());
+      fields.testApi.addEventListener('click', () => { void testApi(); });
+      fields.useCourse.addEventListener('click', () => fillCourse(false));
+      fields.course.addEventListener('input', () => {
+        courseDraft = readCoursePage(doc);
+        showCourse(courseDraft);
+      });
       field('check').addEventListener('click', diagnose);
       bindDocuments(); render(); timer = win.setInterval(() => { void scan(); }, timing.tick);
       win.addEventListener('pagehide', () => { pause('页面已离开'); win.clearInterval(timer); });

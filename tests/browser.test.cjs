@@ -142,6 +142,48 @@ test('ambiguous submission timeout is never retried, even after starting again',
   f.doc.querySelectorAll('.quiz input').forEach(input => { input.checked = false; });
   await f.app.start(); assert.equal(f.records.submissions, 1); assert.match(f.app.state.phase, /已提交过/);
 });
+test('an identical question in a different lesson is eligible for submission', async t => {
+  const f = fixture(t);
+  const nextQuestion = f.doc.querySelector('.quiz').cloneNode(true);
+  const handleSubmit = f.doc.querySelector('#submit').onclick;
+  await f.app.start();
+  assert.equal(f.records.submissions, 1);
+  f.window.history.replaceState(null, '', '#/lesson/2');
+  nextQuestion.querySelector('#submit').onclick = handleSubmit;
+  f.doc.body.append(nextQuestion);
+  await f.app.scan();
+  assert.equal(f.records.submissions, 2);
+  assert.equal(f.records.continues, 2);
+});
+test('ignores a result from a different lesson after submission, including on restart', async t => {
+  const f = fixture(t, { noFeedback: true });
+  let continued = false;
+  f.doc.querySelector('#submit').addEventListener('click', () => {
+    f.window.history.replaceState(null, '', '#/lesson/2');
+    f.doc.querySelector('.quiz').innerHTML = '<div>正确答案：D 你选错了</div><button>继续学习</button>';
+    f.doc.querySelector('.quiz button').onclick = () => { continued = true; };
+  });
+  await f.app.start();
+  assert.equal(f.records.submissions, 1);
+  assert.match(f.app.state.phase, /提交后学习页面地址已变化/);
+  await f.app.start();
+  assert.match(f.app.state.phase, /提交后学习页面地址已变化/);
+  assert.equal(f.records.requests.filter(r => r.url.endsWith('/feedback')).length, 0);
+  assert.equal(continued, false);
+});
+test('ignores a result outside the original quiz on the same lesson', async t => {
+  const f = fixture(t, { noFeedback: true });
+  f.doc.querySelector('#submit').addEventListener('click', () => {
+    const popup = f.doc.createElement('div');
+    popup.innerHTML = '<p>正确答案：A、B、C 你选对了</p><button>继续学习</button>';
+    f.doc.querySelector('.quiz').replaceWith(popup);
+  });
+  await f.app.start();
+  assert.equal(f.records.submissions, 1);
+  assert.match(f.app.state.phase, /不在原弹题内/);
+  assert.equal(f.records.requests.filter(r => r.url.endsWith('/feedback')).length, 0);
+  assert.equal(f.records.continues, 0);
+});
 test('question text changed while waiting for AI cannot submit', async t => {
   const f = fixture(t, { beforeResponse(route, doc) { if (route === '/solve') doc.querySelector('.quiz p').textContent = 'Different question?'; } });
   await f.app.start(); assert.equal(f.records.submissions, 0); assert.match(f.app.state.phase, /已变化/);
@@ -196,6 +238,14 @@ test('custom controls without a verifiable selected state are rejected', async t
 });
 test('diagnostics only reads page and never calls service', t => {
   const f = fixture(t); f.app.diagnose(); assert.match(f.app.state.lastResult, /只读检查成功/); assert.equal(f.records.requests.length, 0);
+});
+test('diagnostics shows the course identifier even if a quiz cannot be read', t => {
+  const f = fixture(t);
+  f.doc.querySelector('.quiz').innerHTML = '<button>提交</button>';
+  f.app.diagnose();
+  assert.match(f.app.state.lastResult, /无法读取文字选项/);
+  assert.match(f.app.state.lastResult, /课程标识：icourse163:learn:test/);
+  assert.equal(f.records.requests.length, 0);
 });
 test('the API connection button sends only an empty request and never starts solving', async t => {
   const f = fixture(t);
@@ -387,6 +437,27 @@ test('navigation while saving feedback cannot click continue on the new course',
   assert.equal(f.records.submissions, 1);
   assert.equal(f.records.continues, 0);
   assert.match(f.app.state.phase, /离开目标课程/);
+});
+test('changing lessons while saving feedback cannot click continue in the new lesson', async t => {
+  const f = fixture(t, { beforeResponse(path, doc) {
+    if (path === '/feedback') doc.defaultView.history.replaceState(null, '', '#/lesson/2');
+  } });
+  await f.app.start();
+  assert.equal(f.records.submissions, 1);
+  assert.equal(f.records.continues, 0);
+  assert.match(f.app.state.phase, /提交后学习页面地址已变化/);
+});
+test('replacing the result while saving feedback prevents continuing', async t => {
+  const f = fixture(t, { beforeResponse(path, doc) {
+    if (path === '/feedback') {
+      const button = doc.querySelector('#continue');
+      button.replaceWith(button.cloneNode(true));
+    }
+  } });
+  await f.app.start();
+  assert.equal(f.records.submissions, 1);
+  assert.equal(f.records.continues, 0);
+  assert.match(f.app.state.phase, /判题弹窗已变化/);
 });
 test('failed checkbox selection cannot trigger submission', async t => {
   const f = fixture(t); f.doc.querySelector('.quiz input').onclick = event => event.preventDefault();

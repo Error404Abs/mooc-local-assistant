@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         中国大学MOOC 视频弹题助手（本机版）
+// @name         网课视频弹题助手
 // @namespace    local.mooc-assistant
-// @version      1.1.1
-// @description  识别文字单选/多选及判断题弹窗，经本机服务答题；遇到异常暂停。
+// @version      1.1.2
+// @description  通过本机 AI 服务辅助处理课程视频弹题。目前适配中国大学 MOOC。
 // @match        https://www.icourse163.org/*
 // @match        https://icourse163.org/*
 // @grant        GM_xmlhttpRequest
@@ -164,6 +164,7 @@
       if (['BODY', 'HTML'].includes(container.tagName)) break;
       text = textOf(container);
       if (/正确答案|你选对了|你选错了|回答正确|回答错误|答对了|答错|Your answer is (correct|incorrect)/i.test(text)) break;
+      if (container === q?.container) break;
     }
     const match = text.match(/正确答案\s*[:：]\s*([A-Z](?:[\s、，,;；]*[A-Z])*)/);
     const ids = match ? [...new Set(match[1].match(/[A-Z]/g))] : [];
@@ -185,7 +186,7 @@
     const doc = win.document;
     const timing = { tick: 750, poll: 200, result: 15000, playback: 10000, paused: 20000, ...timings };
     const state = { active: false, busy: false, phase: '尚未开始', generation: 0, course: null, question: null,
-      answer: null, lastResult: '', judgment: null, submitted: new Set(), request: null, pausedAt: null };
+      submission: null, lastResult: '', judgment: null, submitted: new Set(), request: null, pausedAt: null };
     let panel, timer, fields, status, recent, verdict, courseInfo, modelInfo, courseDraft;
     const boundDocs = new WeakSet();
     function requireCurrentCourse() {
@@ -246,7 +247,7 @@
       state.request?.abort?.(); state.request = null;
       phase(reason);
       if (notify) {
-        try { gm.notification?.({ title: 'MOOC 弹题助手已暂停', text: reason.slice(0, 250), timeout: 10000 }); } catch { /* Panel still displays error. */ }
+        try { gm.notification?.({ title: '网课视频弹题助手已暂停', text: reason.slice(0, 250), timeout: 10000 }); } catch { /* Panel still displays error. */ }
       }
     }
     function request(path, body, generation) {
@@ -281,9 +282,14 @@
       if (!current(generation)) throw new Error('操作已取消。');
       throw new Error(message);
     }
-    function checkedLive(original, lessonUrl) {
+    function requireSameLesson(question, lesson, message) {
+      if (doc.URL !== lesson.url || question.container.ownerDocument.URL !== lesson.frameUrl) {
+        throw new Error(message);
+      }
+    }
+    function checkedLive(original, lesson) {
       const live = activeQuiz();
-      if (doc.URL !== lessonUrl) throw new Error('请求答案期间学习页面地址已变化，已暂停。');
+      requireSameLesson(original, lesson, '请求答案期间学习页面地址已变化，已暂停。');
       if (live?.kind !== 'question' || identity(live) !== identity(original) || live.container !== original.container ||
           live.options.some((o, index) => o.control !== original.options[index].control) ||
           live.options.some(o => o.control.disabled) || live.submit.disabled) throw new Error('题目、选项或弹窗状态已变化，已暂停。');
@@ -309,61 +315,79 @@
       const before = video.currentTime;
       await waitUntil(() => !video.paused && (video.currentTime > before + 0.05 || video.ended), timing.playback, generation,
         '视频没有恢复播放，可能正在缓冲或被浏览器阻止。');
-      state.question = null; state.answer = null; state.pausedAt = null;
+      state.question = null; state.submission = null; state.pausedAt = null;
       phase('监测中，等待下一道弹题');
     }
     async function handleResult(result, generation) {
       requireCurrentCourse();
-      const feedback = readFeedback(result.button, state.question, state.answer?.optionIds);
+      const submission = state.submission;
+      if (!submission) throw new Error('无法关联当前判题结果与已提交弹题，请人工检查。');
+      const { question, answer, lesson } = submission;
+      requireSameLesson(question, lesson, '提交后学习页面地址已变化，已暂停。');
+      if (!question.container.contains(result.button)) {
+        throw new Error('判题结果不在原弹题内，请人工检查。');
+      }
+      const feedback = readFeedback(result.button, question, answer.optionIds);
       state.judgment = feedback.outcome;
       const outcomeText = { correct: '答对了', wrong: '答错了', unknown: '平台结果未确认' }[feedback.outcome];
       const details = [`答题结果：${outcomeText}`];
-      if (state.question) details.push(`题目：${state.question.stem}`);
-      details.push(`你的答案：${state.answer?.optionIds.join('、') || '手动作答'}`);
+      details.push(`题目：${question.stem}`, `你的答案：${answer.optionIds.join('、')}`);
       if (feedback.correctOptionIds.length) details.push(`正确答案：${feedback.correctOptionIds.join('、')}`);
       else if (feedback.outcome !== 'correct') details.push('未读到明确的正确答案，请查看平台反馈。');
       state.lastResult = details.join('\n');
       render(); // Show the platform result even if saving the confirmed answer subsequently fails.
-      if (feedback.correctOptionIds.length && state.question) {
-        await request('/feedback', { question: wireQuestion(state.question), correctOptionIds: feedback.correctOptionIds }, generation);
+      if (feedback.correctOptionIds.length) {
+        await request('/feedback', { question: wireQuestion(question), correctOptionIds: feedback.correctOptionIds }, generation);
       }
       if (!current(generation)) return;
       requireCurrentCourse();
+      requireSameLesson(question, lesson, '提交后学习页面地址已变化，已暂停。');
       if (feedback.outcome === 'wrong') throw new Error('平台显示答错，已记录可读取的正确答案；请人工处理后继续。');
       if (feedback.outcome !== 'correct') throw new Error('无法确认平台判题结果，已暂停，请人工检查。');
+      const live = activeQuiz();
+      if (live?.kind !== 'result' || live.button !== result.button ||
+          !question.container.contains(live.button) || readFeedback(live.button, question, answer.optionIds).outcome !== 'correct') {
+        throw new Error('判题弹窗已变化，请人工检查。');
+      }
       render(); await continuePlayback(result, generation);
     }
     async function answerQuestion(q, generation) {
-      if (state.submitted.has(semanticIdentity(q))) throw new Error('这道题在本次运行中已提交过，停止重复提交。');
+      const lesson = { url: doc.URL, frameUrl: q.container.ownerDocument.URL };
+      const key = JSON.stringify([lesson.url, lesson.frameUrl, semanticIdentity(q)]);
+      state.submission = null;
+      if (state.submitted.has(key)) throw new Error('当前课件已提交过这道题，停止重复提交。');
       if (q.options.some(o => o.initiallySelected)) throw new Error('题目已有选择，请先人工处理，避免覆盖你的答案。');
-      state.question = q; state.answer = null; state.judgment = null;
+      state.question = q; state.judgment = null;
       state.lastResult = `当前题目：${q.stem}\n正在请求答案…`;
       phase('正在读取题目并请求答案…');
-      const lessonUrl = doc.URL;
       const answer = validateAnswer(await request('/solve', { question: wireQuestion(q) }, generation), q);
       if (!current(generation)) return;
-      let live = checkedLive(q, lessonUrl);
+      let live = checkedLive(q, lesson);
       if (live.options.some(o => selected(o.control))) throw new Error('请求答案期间选项被修改，已暂停。');
-      state.answer = answer;
       state.lastResult = `${answer.source === 'cache' ? '已确认题库' : 'AI'}建议：${answer.optionIds.join('、')}。${answer.reason || ''}`;
       phase('正在选择答案…');
       for (const option of live.options) {
         if (!current(generation)) return;
         if (answer.optionIds.includes(option.id)) {
           requireCurrentCourse();
+          requireSameLesson(q, lesson, '请求答案期间学习页面地址已变化，已暂停。');
           option.control.click();
         }
       }
-      live = checkedLive(q, lessonUrl);
+      live = checkedLive(q, lesson);
       const chosen = live.options.filter(o => selected(o.control)).map(o => o.id).sort();
       if (chosen.join('') !== [...answer.optionIds].sort().join('')) throw new Error('无法验证勾选结果，已停止提交。');
       if (!current(generation)) return;
-      state.submitted.add(semanticIdentity(q)); // Set BEFORE clicking, including ambiguous submit outcomes.
+      state.submitted.add(key); // Set before clicking, including ambiguous submit outcomes.
+      state.submission = { question: q, answer, lesson };
       phase('正在提交，等待平台反馈…');
       live.submit.click();
       const result = await waitUntil(() => {
+        requireSameLesson(q, lesson, '提交后学习页面地址已变化，已暂停。');
         const quiz = readQuiz(doc, state.course.title, state.course.id);
-        if (quiz && quiz.kind === 'question' && identity(quiz) !== identity(q)) throw new Error('提交后出现了另一道题，需人工确认上一题结果。');
+        if (quiz?.kind === 'question' && (quiz.container !== q.container || identity(quiz) !== identity(q))) {
+          throw new Error('提交后出现了另一道题，需人工确认上一题结果。');
+        }
         return quiz?.kind === 'result' ? quiz : null;
       }, timing.result, generation, '提交后未读到判题结果，停止重试，请人工检查。').catch(error => {
         if (current(generation)) {
@@ -412,7 +436,7 @@
         if (q?.kind === 'question') await answerQuestion(q, generation);
         else if (q?.kind === 'result') await handleResult(q, generation);
         else {
-          state.question = null;
+          state.question = null; state.submission = null;
           const list = videos();
           if (list.length === 1 && list[0].paused && !list[0].ended) {
             state.pausedAt ??= Date.now();
@@ -468,7 +492,7 @@
         return pause('未确认目标课程。请点“使用当前课程”，或为此页重新填写课程名称。');
       }
       if (state.course?.id !== page.id || state.course?.term !== page.term || state.course?.title !== title) {
-        state.question = null; state.answer = null; state.judgment = null; state.lastResult = '';
+        state.question = null; state.submission = null; state.judgment = null; state.lastResult = '';
       }
       state.course = { id: page.id, term: page.term, title, pageTitle: page.title };
       gm.setValue('courseNames', { ...savedCourses(), [page.id]: title });
@@ -490,23 +514,23 @@
       if (current(generation)) await scan();
     }
     function diagnose() {
+      const page = readCoursePage(doc);
+      showCourse(page);
       try {
-        const page = readCoursePage(doc);
-        showCourse(page);
         const quiz = readQuiz(doc, page?.title || clean(fields.course.value), page?.id);
         if (quiz?.kind === 'question') state.judgment = null;
         state.lastResult = quiz?.kind === 'question' ? `只读检查成功：${quiz.isJudgment ? '判断题' : quiz.type === 'single' ? '单选' : '多选'}；题干：${quiz.stem}\n${quiz.options.map(o => o.id + '. ' + o.text).join('\n')}` :
           quiz?.kind === 'result' ? '发现“继续学习”按钮。当前为判题结果界面。' :
           `未发现答题弹窗。可读页面数：${documents(doc).length}；可见视频数：${videos().length}。`;
-        if (page) state.lastResult += `\n课程标识：${page.id}`;
       } catch (error) { state.judgment = null; state.lastResult = '只读检查：' + error.message; }
+      if (page) state.lastResult += `\n课程标识：${page.id}`;
       render();
     }
     function mount() {
       if (doc.getElementById(PANEL_ID)) return false;
       panel = doc.createElement('aside'); panel.id = PANEL_ID;
       panel.style.cssText = 'position:fixed;right:16px;top:150px;width:300px;z-index:2147483000;background:white;color:#222;padding:14px;border:1px solid #ccc;border-radius:10px;box-shadow:0 4px 18px #0003;font:13px/1.6 sans-serif;max-height:70vh;overflow:auto;text-align:left';
-      panel.innerHTML = '<strong>MOOC 视频弹题助手</strong><div data-field="course-info" style="color:#666"></div>' +
+      panel.innerHTML = '<strong>网课视频弹题助手</strong><div data-field="course-info" style="color:#666"></div>' +
         '<label style="display:block;margin-top:8px">课程名称<input data-field="course" type="text" maxlength="300" style="box-sizing:border-box;width:100%"></label>' +
         '<button type="button" data-field="use-course">使用当前课程</button>' +
         '<label style="display:block;margin-top:8px">本机连接码（不是 API key）<input data-field="token" type="password" autocomplete="off" style="box-sizing:border-box;width:100%"></label>' +

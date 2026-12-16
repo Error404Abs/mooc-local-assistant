@@ -222,7 +222,7 @@ export async function createService({ dataDir, apiKey, config = DEFAULTS, token,
       }
       if (!sameToken(req.headers['x-mooc-token'], token)) throw new AppError('UNAUTHORIZED', '连接码不正确，请从启动窗口复制连接码。', 401);
       if (req.method === 'GET' && req.url === '/health') return reply(res, 200, {
-        ready: Boolean(apiKey), model: config.model, apiProtocol, version: '1.1.1',
+        ready: Boolean(apiKey), model: config.model, apiProtocol, version: '1.1.2',
       });
       if (req.method !== 'POST' || !['/solve', '/feedback', '/test-api'].includes(req.url)) {
         throw new AppError('NOT_FOUND', '接口不存在。', 404);
@@ -290,7 +290,7 @@ export async function main() {
   if (!apiKey) throw new AppError('NO_API_KEY', '密钥为空，未启动服务。');
   const { server, token } = await createService({ dataDir: join(dir, 'local-data'), config, apiKey });
   await new Promise((ok, fail) => { server.once('error', fail); server.listen(config.port, '127.0.0.1', ok); });
-  console.log(`\nMOOC 本机服务已启动：http://127.0.0.1:${config.port}\n模型：${config.model}（${config.apiProtocol}）\n连接码：${token}\n\n把连接码填入课程页面的脚本面板。保持此窗口打开；Ctrl+C 停止服务。\n密钥不会写入文件。`);
+  console.log(`\n网课视频弹题助手本机服务已启动：http://127.0.0.1:${config.port}\n模型：${config.model}（${config.apiProtocol}）\n连接码：${token}\n\n把连接码填入课程页面的脚本面板。保持此窗口打开，按 Ctrl+C 停止服务。\n密钥不会写入文件。`);
   process.once('SIGINT', () => { server.closeAllConnections(); server.close(() => process.exit(0)); });
 }
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
